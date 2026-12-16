@@ -21,8 +21,16 @@ from yt_dlp.utils import DownloadError
 TMP = tempfile.gettempdir()
 os.environ.setdefault("DENO_DIR", os.path.join(TMP, "deno"))
 
-# Vercel's /tmp holds about 500 MB, so keep each download well under that.
+# Vercel's /tmp holds about 500 MB, shared with deno and ffmpeg. Merging a video needs
+# room for the video, the audio and the merged file at the same time.
 MAX_BYTES = 450 * 1024 * 1024
+
+
+def _free_bytes():
+    try:
+        return max(0, shutil.disk_usage(TMP).free - 30 * 1024 * 1024)
+    except OSError:
+        return MAX_BYTES
 HEIGHTS = [1080, 720, 480, 360]
 YOUTUBE_HOSTS = {
     "youtube.com", "www.youtube.com", "m.youtube.com", "music.youtube.com",
@@ -39,37 +47,90 @@ class UserError(Exception):
         self.status = status
 
 
+DENO_VERSION = "2.9.9"
+DENO_ZIP = "deno-x86_64-unknown-linux-gnu.zip"
+DENO_URL = f"https://github.com/denoland/deno/releases/download/v{DENO_VERSION}/{DENO_ZIP}"
+
+
+def _fetch_deno():
+    """Vercel doesn't ship pip's deno binary with the function, so fetch the
+    official pinned release once per instance, check its checksum, and keep it in /tmp."""
+    import hashlib
+    import io
+    import urllib.request
+    import zipfile
+
+    dest = os.path.join(TMP, f"deno-{DENO_VERSION}")
+    if os.path.exists(dest):
+        return dest
+    with urllib.request.urlopen(DENO_URL + ".sha256sum", timeout=30) as r:
+        expected = r.read().decode().split()[0].lower()
+    with urllib.request.urlopen(DENO_URL, timeout=60) as r:
+        data = r.read()
+    if hashlib.sha256(data).hexdigest() != expected:
+        raise RuntimeError("deno checksum mismatch")
+    tmp = dest + ".part"
+    with zipfile.ZipFile(io.BytesIO(data)) as z, open(tmp, "wb") as f:
+        f.write(z.read("deno"))
+    os.chmod(tmp, 0o755)
+    os.replace(tmp, dest)
+    return dest
+
+
 def _find_deno():
+    path = shutil.which("deno")
+    if path:
+        return path
+    if os.name == "nt":
+        return None
     try:
-        import deno
-        return deno.find_deno_bin()
-    except Exception:
-        return shutil.which("deno")
+        return _fetch_deno()
+    except Exception as e:
+        print("couldn't get deno:", repr(e)[:200], flush=True)
+        return None
 
 
 def _find_ffmpeg():
     try:
         import imageio_ffmpeg
-        return imageio_ffmpeg.get_ffmpeg_exe()
+        path = imageio_ffmpeg.get_ffmpeg_exe()
     except Exception:
         return shutil.which("ffmpeg")
+    # Vercel can drop the executable bit and the code folder is read-only,
+    # so run a copy from /tmp when needed.
+    if os.name != "nt" and not os.access(path, os.X_OK):
+        dest = os.path.join(TMP, "ffmpeg-bin")
+        if not os.path.exists(dest):
+            shutil.copyfile(path, dest + ".part")
+            os.chmod(dest + ".part", 0o755)
+            os.replace(dest + ".part", dest)
+        path = dest
+    return path
 
 
 def _cookie_file():
     """Optional: YT_COOKIES env var holding a Netscape cookies.txt, for when YouTube blocks the server."""
-    text = os.environ.get("YT_COOKIES", "").strip()
-    if not text:
+    text = os.environ.get("YT_COOKIES", "")
+    if not text.strip():
         return None
+    # Tidy up what pasting or piping on Windows can do to the file.
+    text = text.lstrip("\ufeff").replace("\r\n", "\n").replace("\r", "\n")
+    if "\n" not in text.strip() and "\\n" in text:
+        text = text.replace("\\n", "\n")
+    lines = [ln.strip("\ufeff") for ln in text.split("\n")]
+    good = [ln for ln in lines if ln and (not ln.startswith("#") or ln.startswith("#HttpOnly_")) and len(ln.split("\t")) == 7]
+    print(f"cookies: {len(lines)} lines, {len(good)} usable", flush=True)
     path = os.path.join(TMP, "yt-cookies.txt")
     with open(path, "w", encoding="utf-8") as f:
-        f.write(text.replace("\\n", "\n") + "\n")
+        f.write("# Netscape HTTP Cookie File\n")
+        f.write("\n".join(good) + "\n")
     return path
 
 
 def _base_opts():
     opts = {
         "quiet": True,
-        "no_warnings": True,
+        "no_warnings": False,
         "noplaylist": True,
         "noprogress": True,
         "socket_timeout": 20,
@@ -102,6 +163,7 @@ def _check_url(url):
 
 def _friendly(err):
     text = str(err)
+    print("yt-dlp error:", text[:500], flush=True)
     low = text.lower()
     if "sign in to confirm" in low or "not a bot" in low:
         return UserError("YouTube is blocking this server right now. Try again in a few minutes.", 503)
@@ -113,10 +175,12 @@ def _friendly(err):
         return UserError("This video is for channel members only.", 403)
     if "live event" in low or "is live" in low or "premieres in" in low:
         return UserError("Live streams and premieres can't be downloaded until they've finished.", 400)
-    if "unavailable" in low or "not available" in low or "removed" in low:
-        return UserError("This video isn't available.", 404)
+    if "no space left" in low:
+        return UserError("This video is too big for this quality here. Pick a lower one.", 413)
     if "requested format is not available" in low:
         return UserError("That quality isn't available for this video. Pick another one.", 400)
+    if "unavailable" in low or "not available" in low or "removed" in low:
+        return UserError("This video isn't available.", 404)
     return UserError("Couldn't get this video. Check the link and try again.", 502)
 
 
@@ -149,6 +213,7 @@ def _qualities(info):
         f for f in formats
         if f.get("height") and f.get("ext") == "mp4" and str(f.get("vcodec", "")).startswith("avc1")
     ]
+    free = min(_free_bytes(), MAX_BYTES)
     out = []
     seen = set()
     for h in HEIGHTS:
@@ -160,16 +225,18 @@ def _qualities(info):
             continue
         seen.add(best["height"])
         size = _size(best, duration)
+        needs = size
         if best.get("acodec") in (None, "none"):
             size += audio_size
+            needs = size * 2  # the two parts plus the merged file
         out.append({
             "id": str(best["height"]),
             "label": f"{best['height']}p",
             "bytes": size,
-            "tooBig": size > MAX_BYTES,
+            "tooBig": needs > free,
         })
     if best_audio:
-        out.append({"id": "audio", "label": "Audio only", "bytes": audio_size, "tooBig": audio_size > MAX_BYTES})
+        out.append({"id": "audio", "label": "Audio only", "bytes": audio_size, "tooBig": audio_size > free})
     return out
 
 
@@ -182,7 +249,9 @@ async def _user_error(_, exc: UserError):
 def info(url: str = Query("")):
     url = _check_url(url)
     try:
-        with yt_dlp.YoutubeDL(_base_opts()) as ydl:
+        opts = _base_opts()
+        opts["ignore_no_formats_error"] = True
+        with yt_dlp.YoutubeDL(opts) as ydl:
             data = ydl.extract_info(url, download=False)
     except DownloadError as e:
         raise _friendly(e)
@@ -226,7 +295,7 @@ def download(url: str = Query(""), q: str = Query("720")):
     opts.update({
         "format": fmt,
         "outtmpl": os.path.join(workdir, "video.%(ext)s"),
-        "max_filesize": MAX_BYTES,
+        "max_filesize": min(_free_bytes(), MAX_BYTES),
         "overwrites": True,
     })
     if ext == "mp4":
@@ -237,7 +306,14 @@ def download(url: str = Query(""), q: str = Query("720")):
     except DownloadError as e:
         shutil.rmtree(workdir, ignore_errors=True)
         raise _friendly(e)
-    except Exception:
+    except OSError as e:
+        shutil.rmtree(workdir, ignore_errors=True)
+        if e.errno == 28:
+            raise UserError("This video is too big for this quality here. Pick a lower one.", 413)
+        print("download failed:", repr(e)[:500], flush=True)
+        raise UserError("Something went wrong while downloading. Try again.", 500)
+    except Exception as e:
+        print("download failed:", repr(e)[:500], flush=True)
         shutil.rmtree(workdir, ignore_errors=True)
         raise UserError("Something went wrong while downloading. Try again.", 500)
 
