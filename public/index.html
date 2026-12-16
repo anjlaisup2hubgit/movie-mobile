@@ -61,7 +61,7 @@
   <h1>MovieMobile</h1>
   <p class="sub">Paste a YouTube link and save the video to your phone.</p>
 
-  <form id="form">
+  <form id="form" novalidate>
     <div class="field">
       <input id="url" type="url" inputmode="url" autocomplete="off" autocapitalize="off"
         spellcheck="false" placeholder="https://youtu.be/…" aria-label="YouTube link" />
@@ -96,6 +96,15 @@ let current = null;        // video info from /api/info
 let controller = null;     // AbortController for the running request
 let savedFile = null;      // File ready to share
 let blobUrl = null;
+const isIOS = /iPhone|iPad|iPod/.test(navigator.userAgent) ||
+  (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+
+// Apps often share "Look at this https://youtu.be/…": pull out just the link.
+function extractLink(text) {
+  text = (text || '').trim();
+  const m = text.match(/https?:\/\/\S+/i) || text.match(/(?:^|\s)((?:www\.|m\.|music\.)?(?:youtube\.com|youtu\.be)\/\S+)/i);
+  return m ? (m[1] || m[0]).replace(/[)\].,!?'"]+$/, '') : text;
+}
 
 function showError(msg) {
   $('error').textContent = msg;
@@ -139,7 +148,7 @@ function resetDownload() {
 $('paste').onclick = async () => {
   try {
     const text = await navigator.clipboard.readText();
-    if (text) { $('url').value = text.trim(); $('form').requestSubmit(); }
+    if (text) { $('url').value = extractLink(text); $('form').requestSubmit(); }
   } catch {
     $('url').focus();
     showError('Your browser blocked pasting. Press and hold in the box and tap Paste.');
@@ -148,7 +157,8 @@ $('paste').onclick = async () => {
 
 $('form').onsubmit = async (e) => {
   e.preventDefault();
-  const url = $('url').value.trim();
+  const url = extractLink($('url').value);
+  $('url').value = url;
   showError('');
   if (!url) { showError('Paste a YouTube link first.'); return; }
   if (controller) controller.abort();
@@ -164,7 +174,7 @@ $('form').onsubmit = async (e) => {
     renderVideo();
     history.replaceState(null, '', '?url=' + encodeURIComponent(current.url));
   } catch (err) {
-    if (err.name !== 'AbortError') showError(err.message === 'Failed to fetch'
+    if (err.name !== 'AbortError') showError(err.name === 'TypeError'
       ? 'No connection. Check your internet and try again.' : err.message);
   } finally {
     controller = null;
@@ -174,6 +184,8 @@ $('form').onsubmit = async (e) => {
 };
 
 function renderVideo() {
+  $('thumb').hidden = !current.thumbnail;
+  $('thumb').onerror = () => { $('thumb').hidden = true; };
   $('thumb').src = current.thumbnail || '';
   $('title').textContent = current.title;
   $('channel').textContent = [current.channel, current.duration ? fmtTime(current.duration) : '']
@@ -252,7 +264,7 @@ async function startDownload(q) {
   } catch (err) {
     resetDownload();
     if (err.name === 'AbortError') return;
-    showError(err.message === 'Failed to fetch' || err.name === 'TypeError'
+    showError(err.name === 'TypeError'
       ? 'The connection dropped. Check your internet and try again.' : err.message);
   } finally {
     controller = null;
@@ -271,22 +283,26 @@ function showSaveButtons(isAudio) {
   $('statusText').classList.add('done');
   const row = $('statusButtons');
   row.replaceChildren();
-  const canShare = navigator.canShare && navigator.canShare({ files: [savedFile] });
-  if (canShare) {
-    row.append(button(isAudio ? 'Share / Save' : 'Save to Photos', 'primary', async () => {
-      try { await navigator.share({ files: [savedFile] }); }
-      catch (err) {
-        if (err.name !== 'AbortError') showError('Sharing failed. Use “Save to Files” instead.');
-      }
-    }));
-  }
+  let canShare = false;
+  try { canShare = !!(navigator.canShare && navigator.canShare({ files: [savedFile] })); } catch {}
+  // On iPhone the share sheet is how a video gets into Photos, so it leads.
+  // Elsewhere a normal download is the main way, with sharing as an extra.
+  const shareFirst = canShare && isIOS;
+  const share = async () => {
+    try { await navigator.share({ files: [savedFile] }); }
+    catch (err) {
+      if (err.name !== 'AbortError') showError('Sharing failed. Use “Save to Files” instead.');
+    }
+  };
+  if (shareFirst) row.append(button(isAudio ? 'Share / Save' : 'Save to Photos', 'primary', share));
   const a = document.createElement('a');
   a.href = blobUrl;
   a.download = savedFile.name;
-  a.className = 'btn ' + (canShare ? 'ghost' : 'primary');
-  a.textContent = canShare ? 'Save to Files' : 'Save';
+  a.className = 'btn ' + (shareFirst ? 'ghost' : 'primary');
+  a.textContent = shareFirst ? 'Save to Files' : 'Save';
   row.append(a);
-  if (!canShare) a.click();
+  if (canShare && !shareFirst) row.append(button('Share', 'ghost', share));
+  if (!isIOS) a.click();
 }
 
 // Open with ?url=... (e.g. from a shortcut) to look it up straight away.

@@ -10,12 +10,14 @@ import re
 import shutil
 import tempfile
 import uuid
-from urllib.parse import quote, urlparse
+import time
+from urllib.parse import parse_qs, quote, urlparse
 
 from fastapi import FastAPI, Query
 from fastapi.responses import FileResponse, JSONResponse
 from starlette.background import BackgroundTask
 import yt_dlp
+from yt_dlp.extractor.youtube import YoutubeIE
 from yt_dlp.utils import DownloadError
 
 TMP = tempfile.gettempdir()
@@ -31,6 +33,8 @@ def _free_bytes():
         return max(0, shutil.disk_usage(TMP).free - 30 * 1024 * 1024)
     except OSError:
         return MAX_BYTES
+
+
 HEIGHTS = [1080, 720, 480, 360]
 YOUTUBE_HOSTS = {
     "youtube.com", "www.youtube.com", "m.youtube.com", "music.youtube.com",
@@ -69,7 +73,7 @@ def _fetch_deno():
         data = r.read()
     if hashlib.sha256(data).hexdigest() != expected:
         raise RuntimeError("deno checksum mismatch")
-    tmp = dest + ".part"
+    tmp = f"{dest}.{uuid.uuid4().hex}.part"
     with zipfile.ZipFile(io.BytesIO(data)) as z, open(tmp, "wb") as f:
         f.write(z.read("deno"))
     os.chmod(tmp, 0o755)
@@ -101,9 +105,10 @@ def _find_ffmpeg():
     if os.name != "nt" and not os.access(path, os.X_OK):
         dest = os.path.join(TMP, "ffmpeg-bin")
         if not os.path.exists(dest):
-            shutil.copyfile(path, dest + ".part")
-            os.chmod(dest + ".part", 0o755)
-            os.replace(dest + ".part", dest)
+            tmp = f"{dest}.{uuid.uuid4().hex}.part"
+            shutil.copyfile(path, tmp)
+            os.chmod(tmp, 0o755)
+            os.replace(tmp, dest)
         path = dest
     return path
 
@@ -113,21 +118,38 @@ COOKIE_TTL = 120  # seconds before checking Blob for newer cookies
 _cookie_cache = {"at": 0.0, "text": None}
 
 
+def _read_cookie_blob():
+    """Plain HTTPS read of the private blob (no SDK: its extra packages would be
+    installed into /tmp on Vercel and crowd out downloads)."""
+    import urllib.error
+    import urllib.request
+
+    token = os.environ.get("BLOB_READ_WRITE_TOKEN", "").strip()
+    prefix = "vercel_blob_rw_"
+    if not token.startswith(prefix):
+        return None
+    store = token[len(prefix):].split("_", 1)[0].lower()
+    # The random query skips cached copies, so a fresh upload is seen straight away.
+    url = f"https://{store}.private.blob.vercel-storage.com/{COOKIE_BLOB}?v={uuid.uuid4().hex}"
+    req = urllib.request.Request(url, headers={"authorization": f"Bearer {token}"})
+    try:
+        with urllib.request.urlopen(req, timeout=10) as r:
+            return r.read().decode("utf-8", "replace")
+    except urllib.error.HTTPError as e:
+        if e.code != 404:
+            print("couldn't read cookies from Blob: HTTP", e.code, flush=True)
+    except Exception as e:
+        print("couldn't read cookies from Blob:", type(e).__name__, flush=True)
+    return None
+
+
 def _cookie_text():
     """YouTube cookies (Netscape cookies.txt). Read from the private Blob store, which
     update-cookies.ps1 writes to, falling back to the YT_COOKIES env var."""
-    import time
-
     now = time.time()
     if _cookie_cache["text"] is not None and now - _cookie_cache["at"] < COOKIE_TTL:
         return _cookie_cache["text"]
-    text = None
-    if os.environ.get("BLOB_READ_WRITE_TOKEN"):
-        try:
-            from vercel.blob.sync import get_blob
-            text = get_blob(COOKIE_BLOB, access="private").body.decode("utf-8", "replace")
-        except Exception as e:
-            print("couldn't read cookies from Blob:", type(e).__name__, flush=True)
+    text = _read_cookie_blob()
     if not text:
         text = os.environ.get("YT_COOKIES", "")
     _cookie_cache.update(at=now, text=text)
@@ -144,12 +166,25 @@ def _cookie_file():
         text = text.replace("\\n", "\n")
     lines = [ln.strip("\ufeff") for ln in text.split("\n")]
     good = [ln for ln in lines if ln and (not ln.startswith("#") or ln.startswith("#HttpOnly_")) and len(ln.split("\t")) == 7]
-    print(f"cookies: {len(lines)} lines, {len(good)} usable", flush=True)
-    path = os.path.join(TMP, "yt-cookies.txt")
+    if not good:
+        print("cookies: none usable", flush=True)
+        return None
+    # One file per request: yt-dlp writes cookies back when it finishes,
+    # so a shared file could be corrupted by two requests at once.
+    path = os.path.join(TMP, f"yt-cookies-{uuid.uuid4().hex}.txt")
     with open(path, "w", encoding="utf-8") as f:
         f.write("# Netscape HTTP Cookie File\n")
         f.write("\n".join(good) + "\n")
     return path
+
+
+def _cleanup(opts):
+    path = opts.get("cookiefile")
+    if path:
+        try:
+            os.remove(path)
+        except OSError:
+            pass
 
 
 def _base_opts():
@@ -180,9 +215,20 @@ def _check_url(url):
         raise UserError("Paste a YouTube link first.")
     if not re.match(r"^https?://", url, re.I):
         url = "https://" + url
-    host = (urlparse(url).hostname or "").lower()
+    parsed = urlparse(url)
+    host = (parsed.hostname or "").lower()
     if host not in YOUTUBE_HOSTS:
         raise UserError("That isn't a YouTube link. Copy the link from the YouTube app's Share button.")
+    # A video inside a playlist: keep just the video.
+    video_id = (parse_qs(parsed.query).get("v") or [None])[0]
+    if video_id and parsed.path.rstrip("/") == "/watch":
+        url = "https://www.youtube.com/watch?v=" + video_id
+    elif "list" in parse_qs(parsed.query) and host == "youtu.be" and len(parsed.path) > 1:
+        url = "https://youtu.be" + parsed.path
+    if not YoutubeIE.suitable(url):
+        if "list" in parse_qs(parsed.query) or "/playlist" in parsed.path:
+            raise UserError("That's a playlist. Open one video and share its link instead.")
+        raise UserError("That isn't a link to a YouTube video. Open the video and use its Share button.")
     return url
 
 
@@ -273,17 +319,22 @@ async def _user_error(_, exc: UserError):
 @app.get("/api/info")
 def info(url: str = Query("")):
     url = _check_url(url)
+    opts = _base_opts()
     try:
-        opts = _base_opts()
-        opts["ignore_no_formats_error"] = True
         with yt_dlp.YoutubeDL(opts) as ydl:
             data = ydl.extract_info(url, download=False)
     except DownloadError as e:
+        low = str(e).lower()
+        if "requested format is not available" in low or "no video formats found" in low:
+            print("yt-dlp error:", str(e)[:300], flush=True)
+            raise UserError("No phone-friendly version of this video was found.", 404)
         raise _friendly(e)
+    finally:
+        _cleanup(opts)
     if data.get("_type") == "playlist":
         raise UserError("That's a playlist. Open one video and share its link instead.")
-    if data.get("is_live"):
-        raise UserError("Live streams can't be downloaded until they've finished.")
+    if data.get("is_live") or data.get("live_status") in ("is_live", "is_upcoming"):
+        raise UserError("Live streams and premieres can't be downloaded until they've finished.")
     qualities = _qualities(data)
     if not qualities:
         raise UserError("No phone-friendly version of this video was found.", 404)
@@ -296,6 +347,32 @@ def info(url: str = Query("")):
         "url": data.get("webpage_url") or url,
         "qualities": qualities,
     }
+
+
+def _not_live(info, incomplete=False):
+    if info.get("is_live") or info.get("live_status") in ("is_live", "is_upcoming"):
+        return "live"
+    return None
+
+
+def _remove_stale_workdirs(max_age=600):
+    """Downloads cut off by the time limit never reach their cleanup; clear them out."""
+    now = time.time()
+    try:
+        names = os.listdir(TMP)
+    except OSError:
+        return
+    for name in names:
+        if name.startswith(("mm-", "yt-cookies-")):
+            path = os.path.join(TMP, name)
+            try:
+                if now - os.path.getmtime(path) > max_age:
+                    if os.path.isdir(path):
+                        shutil.rmtree(path, ignore_errors=True)
+                    else:
+                        os.remove(path)
+            except OSError:
+                pass
 
 
 def _safe_name(title, ext):
@@ -314,6 +391,8 @@ def download(url: str = Query(""), q: str = Query("720")):
     else:
         raise UserError("Unknown quality.")
 
+    _remove_stale_workdirs()
+    print(f"download q={q} free={_free_bytes() // 1048576} MB", flush=True)
     workdir = os.path.join(TMP, "mm-" + uuid.uuid4().hex)
     os.makedirs(workdir)
     opts = _base_opts()
@@ -322,6 +401,7 @@ def download(url: str = Query(""), q: str = Query("720")):
         "outtmpl": os.path.join(workdir, "video.%(ext)s"),
         "max_filesize": min(_free_bytes(), MAX_BYTES),
         "overwrites": True,
+        "match_filter": _not_live,
     })
     if ext == "mp4":
         opts["merge_output_format"] = "mp4"
@@ -330,6 +410,10 @@ def download(url: str = Query(""), q: str = Query("720")):
             data = ydl.extract_info(url, download=True)
     except DownloadError as e:
         shutil.rmtree(workdir, ignore_errors=True)
+        low = str(e).lower()
+        if "postprocessing" in low or "conversion failed" in low:
+            print("merge failed:", str(e)[:300], flush=True)
+            raise UserError("This video is too big for this quality here. Pick a lower one.", 413)
         raise _friendly(e)
     except OSError as e:
         shutil.rmtree(workdir, ignore_errors=True)
@@ -341,11 +425,18 @@ def download(url: str = Query(""), q: str = Query("720")):
         print("download failed:", repr(e)[:500], flush=True)
         shutil.rmtree(workdir, ignore_errors=True)
         raise UserError("Something went wrong while downloading. Try again.", 500)
+    finally:
+        _cleanup(opts)
 
-    files = [f for f in os.listdir(workdir) if not f.endswith((".part", ".ytdl", ".temp"))]
+    # Only the finished file counts. If one part was skipped (e.g. too big), yt-dlp
+    # leaves the other part behind, such as just the audio of a video.
+    expected = "video." + ext
+    files = [expected] if os.path.isfile(os.path.join(workdir, expected)) else []
     if not files:
         shutil.rmtree(workdir, ignore_errors=True)
-        raise UserError("This video is too big for this quality. Pick a lower one.", 413)
+        if data.get("is_live") or data.get("live_status") in ("is_live", "is_upcoming"):
+            raise UserError("Live streams and premieres can't be downloaded until they've finished.")
+        raise UserError("This video is too big for this quality here. Pick a lower one.", 413)
     path = os.path.join(workdir, files[0])
     real_ext = files[0].rsplit(".", 1)[-1]
     name = _safe_name(data.get("title"), real_ext)
