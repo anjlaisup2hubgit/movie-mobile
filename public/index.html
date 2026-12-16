@@ -1,0 +1,297 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+<meta name="theme-color" content="#111114" />
+<meta name="apple-mobile-web-app-capable" content="yes" />
+<meta name="apple-mobile-web-app-title" content="MovieMobile" />
+<title>MovieMobile</title>
+<style>
+  :root {
+    --bg: #111114; --card: #1c1c21; --line: #2c2c33; --text: #f2f2f5; --muted: #9a9aa3;
+    --accent: #ff3b45; --accent-text: #fff; --ok: #34c759; --radius: 16px;
+  }
+  * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+  html, body { margin: 0; background: var(--bg); color: var(--text);
+    font: 16px/1.4 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }
+  main { max-width: 520px; margin: 0 auto;
+    padding: max(20px, env(safe-area-inset-top)) 16px max(28px, env(safe-area-inset-bottom)); }
+  h1 { font-size: 26px; margin: 8px 0 4px; letter-spacing: -0.02em; }
+  .sub { color: var(--muted); margin: 0 0 18px; font-size: 15px; }
+  form { display: flex; flex-direction: column; gap: 10px; }
+  .field { display: flex; gap: 8px; }
+  input[type=url] { flex: 1; min-width: 0; font-size: 17px; padding: 14px; border-radius: 12px;
+    border: 1px solid var(--line); background: var(--card); color: var(--text); outline: none; }
+  input[type=url]:focus { border-color: #55555f; }
+  button { font: inherit; font-weight: 600; border: 0; border-radius: 12px; padding: 14px 16px;
+    cursor: pointer; min-height: 48px; }
+  button:disabled { opacity: .5; cursor: default; }
+  .primary { background: var(--accent); color: var(--accent-text); }
+  .ghost { background: var(--card); color: var(--text); border: 1px solid var(--line); }
+  .card { margin-top: 18px; background: var(--card); border: 1px solid var(--line);
+    border-radius: var(--radius); overflow: hidden; }
+  .thumb { width: 100%; aspect-ratio: 16/9; object-fit: cover; display: block; background: #000; }
+  .meta { padding: 14px 14px 4px; }
+  .title { font-weight: 600; font-size: 17px; margin: 0 0 2px; overflow-wrap: anywhere; }
+  .channel { color: var(--muted); font-size: 14px; }
+  .choices { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; padding: 12px 14px 14px; }
+  .choice { background: #26262d; color: var(--text); text-align: left; display: flex;
+    flex-direction: column; gap: 2px; border: 1px solid transparent; }
+  .choice small { font-weight: 400; color: var(--muted); font-size: 13px; }
+  .choice.audio { grid-column: 1 / -1; }
+  .status { padding: 16px 14px; }
+  .bar { height: 8px; background: #2c2c33; border-radius: 99px; overflow: hidden; margin: 10px 0 12px; }
+  .bar > i { display: block; height: 100%; width: 0; background: var(--accent); transition: width .2s; }
+  .bar.wait > i { width: 35%; animation: slide 1.2s ease-in-out infinite; }
+  @keyframes slide { 0% { margin-left: -35%; } 100% { margin-left: 100%; } }
+  .row { display: flex; gap: 8px; flex-wrap: wrap; }
+  .row > * { flex: 1; }
+  .error { margin-top: 14px; padding: 12px 14px; border-radius: 12px; background: #3a1418;
+    color: #ffb3b8; font-size: 15px; }
+  .done { color: var(--ok); font-weight: 600; }
+  .hint { color: var(--muted); font-size: 13px; margin-top: 18px; }
+  a.btn { display: flex; align-items: center; justify-content: center; text-decoration: none;
+    font-weight: 600; border-radius: 12px; min-height: 48px; padding: 14px 16px; }
+  [hidden] { display: none !important; }
+</style>
+</head>
+<body>
+<main>
+  <h1>MovieMobile</h1>
+  <p class="sub">Paste a YouTube link and save the video to your phone.</p>
+
+  <form id="form">
+    <div class="field">
+      <input id="url" type="url" inputmode="url" autocomplete="off" autocapitalize="off"
+        spellcheck="false" placeholder="https://youtu.be/…" aria-label="YouTube link" />
+      <button type="button" class="ghost" id="paste">Paste</button>
+    </div>
+    <button class="primary" id="find" type="submit">Find video</button>
+  </form>
+
+  <div class="error" id="error" role="alert" hidden></div>
+
+  <section class="card" id="video" hidden>
+    <img class="thumb" id="thumb" alt="" />
+    <div class="meta">
+      <p class="title" id="title"></p>
+      <div class="channel" id="channel"></div>
+    </div>
+    <div class="choices" id="choices"></div>
+    <div class="status" id="status" hidden>
+      <div id="statusText"></div>
+      <div class="bar" id="bar"><i id="barFill"></i></div>
+      <div class="row" id="statusButtons"></div>
+    </div>
+  </section>
+
+  <p class="hint">On iPhone, tap <b>Save to Photos</b> when the download finishes, then pick
+    “Save Video” in the share sheet. Audio goes to Files.</p>
+</main>
+
+<script>
+const $ = (id) => document.getElementById(id);
+let current = null;        // video info from /api/info
+let controller = null;     // AbortController for the running request
+let savedFile = null;      // File ready to share
+let blobUrl = null;
+
+function showError(msg) {
+  $('error').textContent = msg;
+  $('error').hidden = !msg;
+}
+
+function fmtBytes(n) {
+  if (!n) return '';
+  const mb = n / 1048576;
+  return mb >= 1000 ? (mb / 1024).toFixed(1) + ' GB' : Math.max(1, Math.round(mb)) + ' MB';
+}
+
+function fmtTime(s) {
+  s = Math.round(s || 0);
+  const h = Math.floor(s / 3600), m = Math.floor(s % 3600 / 60), sec = s % 60;
+  return (h ? h + ':' + String(m).padStart(2, '0') : m) + ':' + String(sec).padStart(2, '0');
+}
+
+async function readError(res) {
+  try { const j = await res.json(); if (j && j.error) return j.error; } catch {}
+  if (res.status === 504) return 'The download took too long. Try a lower quality.';
+  return 'Something went wrong (' + res.status + '). Try again.';
+}
+
+function setBusy(busy) {
+  $('find').disabled = busy;
+  $('url').disabled = busy;
+  $('paste').disabled = busy;
+  document.querySelectorAll('.choice').forEach(b => b.disabled = busy || b.dataset.tooBig === '1');
+}
+
+function resetDownload() {
+  if (blobUrl) URL.revokeObjectURL(blobUrl);
+  blobUrl = null;
+  savedFile = null;
+  $('status').hidden = true;
+  $('statusText').classList.remove('done');
+  $('statusButtons').replaceChildren();
+}
+
+$('paste').onclick = async () => {
+  try {
+    const text = await navigator.clipboard.readText();
+    if (text) { $('url').value = text.trim(); $('form').requestSubmit(); }
+  } catch {
+    $('url').focus();
+    showError('Your browser blocked pasting. Press and hold in the box and tap Paste.');
+  }
+};
+
+$('form').onsubmit = async (e) => {
+  e.preventDefault();
+  const url = $('url').value.trim();
+  showError('');
+  if (!url) { showError('Paste a YouTube link first.'); return; }
+  if (controller) controller.abort();
+  resetDownload();
+  $('video').hidden = true;
+  controller = new AbortController();
+  setBusy(true);
+  $('find').textContent = 'Finding…';
+  try {
+    const res = await fetch('/api/info?url=' + encodeURIComponent(url), { signal: controller.signal });
+    if (!res.ok) throw new Error(await readError(res));
+    current = await res.json();
+    renderVideo();
+    history.replaceState(null, '', '?url=' + encodeURIComponent(current.url));
+  } catch (err) {
+    if (err.name !== 'AbortError') showError(err.message === 'Failed to fetch'
+      ? 'No connection. Check your internet and try again.' : err.message);
+  } finally {
+    controller = null;
+    setBusy(false);
+    $('find').textContent = 'Find video';
+  }
+};
+
+function renderVideo() {
+  $('thumb').src = current.thumbnail || '';
+  $('title').textContent = current.title;
+  $('channel').textContent = [current.channel, current.duration ? fmtTime(current.duration) : '']
+    .filter(Boolean).join(' · ');
+  const box = $('choices');
+  box.replaceChildren();
+  for (const q of current.qualities) {
+    const b = document.createElement('button');
+    b.type = 'button';
+    b.className = 'choice' + (q.id === 'audio' ? ' audio' : '');
+    b.dataset.tooBig = q.tooBig ? '1' : '0';
+    b.disabled = q.tooBig;
+    const label = document.createElement('span');
+    label.textContent = q.label;
+    const small = document.createElement('small');
+    small.textContent = q.tooBig ? 'Too big for this site'
+      : (q.bytes ? 'about ' + fmtBytes(q.bytes) : (q.id === 'audio' ? 'M4A' : 'MP4'));
+    b.append(label, small);
+    b.onclick = () => startDownload(q);
+    box.append(b);
+  }
+  $('video').hidden = false;
+}
+
+function setStatus(text, pct) {
+  $('status').hidden = false;
+  $('statusText').textContent = text;
+  const bar = $('bar');
+  bar.hidden = pct === null;
+  bar.classList.toggle('wait', pct === undefined);
+  $('barFill').style.width = pct === undefined || pct === null ? '' : pct + '%';
+}
+
+function button(text, cls, onclick) {
+  const b = document.createElement('button');
+  b.type = 'button'; b.className = cls; b.textContent = text; b.onclick = onclick;
+  return b;
+}
+
+async function startDownload(q) {
+  if (!current) return;
+  showError('');
+  resetDownload();
+  controller = new AbortController();
+  setBusy(true);
+  setStatus('Getting the ' + q.label.toLowerCase() + ' file ready… this can take a minute.', undefined);
+  $('status').scrollIntoView({ behavior: 'smooth', block: 'center' });
+  $('statusButtons').replaceChildren(button('Cancel', 'ghost', () => controller && controller.abort()));
+  try {
+    const url = '/api/download?url=' + encodeURIComponent(current.url) + '&q=' + encodeURIComponent(q.id);
+    const res = await fetch(url, { signal: controller.signal });
+    if (!res.ok) throw new Error(await readError(res));
+    const total = Number(res.headers.get('content-length')) || 0;
+    const chunks = [];
+    let got = 0;
+    if (res.body && res.body.getReader) {
+      const reader = res.body.getReader();
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        chunks.push(value);
+        got += value.length;
+        setStatus('Downloading… ' + fmtBytes(got) + (total ? ' of ' + fmtBytes(total) : ''),
+          total ? Math.min(100, got / total * 100) : undefined);
+      }
+    } else {
+      chunks.push(await res.arrayBuffer());
+    }
+    if (total && got && got < total) throw new Error('The download was cut off. Try again.');
+    const isAudio = q.id === 'audio';
+    const type = isAudio ? 'audio/mp4' : 'video/mp4';
+    const name = fileName(current.title, isAudio ? 'm4a' : 'mp4');
+    savedFile = new File(chunks, name, { type });
+    blobUrl = URL.createObjectURL(savedFile);
+    showSaveButtons(isAudio);
+  } catch (err) {
+    resetDownload();
+    if (err.name === 'AbortError') return;
+    showError(err.message === 'Failed to fetch' || err.name === 'TypeError'
+      ? 'The connection dropped. Check your internet and try again.' : err.message);
+  } finally {
+    controller = null;
+    setBusy(false);
+  }
+}
+
+function fileName(title, ext) {
+  const clean = (title || 'video').replace(/[\\/:*?"<>|\u0000-\u001f]+/g, ' ')
+    .replace(/\s+/g, ' ').trim().slice(0, 120) || 'video';
+  return clean + '.' + ext;
+}
+
+function showSaveButtons(isAudio) {
+  setStatus('Ready: ' + savedFile.name + ' (' + fmtBytes(savedFile.size) + ')', null);
+  $('statusText').classList.add('done');
+  const row = $('statusButtons');
+  row.replaceChildren();
+  const canShare = navigator.canShare && navigator.canShare({ files: [savedFile] });
+  if (canShare) {
+    row.append(button(isAudio ? 'Share / Save' : 'Save to Photos', 'primary', async () => {
+      try { await navigator.share({ files: [savedFile] }); }
+      catch (err) {
+        if (err.name !== 'AbortError') showError('Sharing failed. Use “Save to Files” instead.');
+      }
+    }));
+  }
+  const a = document.createElement('a');
+  a.href = blobUrl;
+  a.download = savedFile.name;
+  a.className = 'btn ' + (canShare ? 'ghost' : 'primary');
+  a.textContent = canShare ? 'Save to Files' : 'Save';
+  row.append(a);
+  if (!canShare) a.click();
+}
+
+// Open with ?url=... (e.g. from a shortcut) to look it up straight away.
+const start = new URLSearchParams(location.search).get('url');
+if (start) { $('url').value = start; $('form').requestSubmit(); }
+</script>
+</body>
+</html>
