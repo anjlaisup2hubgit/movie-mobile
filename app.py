@@ -108,9 +108,34 @@ def _find_ffmpeg():
     return path
 
 
+COOKIE_BLOB = "secrets/yt-cookies.txt"
+COOKIE_TTL = 120  # seconds before checking Blob for newer cookies
+_cookie_cache = {"at": 0.0, "text": None}
+
+
+def _cookie_text():
+    """YouTube cookies (Netscape cookies.txt). Read from the private Blob store, which
+    update-cookies.ps1 writes to, falling back to the YT_COOKIES env var."""
+    import time
+
+    now = time.time()
+    if _cookie_cache["text"] is not None and now - _cookie_cache["at"] < COOKIE_TTL:
+        return _cookie_cache["text"]
+    text = None
+    if os.environ.get("BLOB_READ_WRITE_TOKEN"):
+        try:
+            from vercel.blob.sync import get_blob
+            text = get_blob(COOKIE_BLOB, access="private").body.decode("utf-8", "replace")
+        except Exception as e:
+            print("couldn't read cookies from Blob:", type(e).__name__, flush=True)
+    if not text:
+        text = os.environ.get("YT_COOKIES", "")
+    _cookie_cache.update(at=now, text=text)
+    return text
+
+
 def _cookie_file():
-    """Optional: YT_COOKIES env var holding a Netscape cookies.txt, for when YouTube blocks the server."""
-    text = os.environ.get("YT_COOKIES", "")
+    text = _cookie_text()
     if not text.strip():
         return None
     # Tidy up what pasting or piping on Windows can do to the file.

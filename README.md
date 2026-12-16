@@ -27,13 +27,14 @@ Then open http://localhost:8765 (or your PC's IP from a phone on the same Wi-Fi,
 
 Deploys to Vercel as a Python function. Vercel's limits apply: 5 minutes per download and about 500 MB of `/tmp`, so long videos may only be available at lower qualities.
 
-YouTube blocks cloud servers with a "confirm you're not a bot" check, so the site needs a `YT_COOKIES` environment variable in Vercel holding a Netscape `cookies.txt` from a browser signed in to a spare YouTube account:
+YouTube blocks cloud servers with a "confirm you're not a bot" check, so the site uses cookies from a spare YouTube account. They live in the project's private Vercel Blob store (`secrets/yt-cookies.txt`), and the server checks for new ones every 2 minutes, so updating them needs no redeploy.
+
+To set or update them, sign in to the spare account in Firefox, then run this from this folder:
 
 ```
-yt-dlp --cookies-from-browser firefox --cookies yt-cookies.txt --skip-download "https://youtu.be/jNQXAC9IVRw"
-Get-Content yt-cookies.txt -Raw | vercel env add YT_COOKIES production
+powershell -ExecutionPolicy Bypass -File .\update-cookies.ps1
 ```
 
-Then redeploy. If the site starts saying YouTube is blocking it again, the cookies have expired: export and add them again.
+The script exports the cookies with yt-dlp, keeps only the YouTube and Google ones, uploads them and deletes the local copy. Run it again whenever the site says YouTube is blocking it. A `YT_COOKIES` environment variable still works as a fallback.
 
 Only download videos you have the right to save.
