@@ -8,9 +8,10 @@ Paste a YouTube link, pick a quality, and the video downloads as an MP4 (H.264 +
 
 - `public/index.html`: the page.
 - `app.py`: a FastAPI app with two routes:
-  - `GET /api/info?url=…`: title, thumbnail and the qualities you can save.
-  - `GET /api/download?url=…&q=720` (or `q=audio`): yt-dlp downloads and merges the file in `/tmp`, then streams it back.
-- Only YouTube links are accepted, single videos only. Qualities that won't fit in the server's free space are greyed out.
+  - `GET /api/info?url=…`: title, thumbnail and the qualities you can save. For a playlist link, the list of its videos (the first 100).
+  - `GET /api/download?url=…&q=720` (or `q=audio`): yt-dlp finds the video, then the server fetches it in 10 MB pieces and pipes it straight into ffmpeg, which joins it with the audio into an MP4 in `/tmp` that is streamed back. Only the audio and the finished file sit on disk, so 1080p fits for videos up to about 400 MB.
+- Only YouTube links are accepted. Qualities that won't fit in the server's free space are greyed out.
+- Playlists: the page downloads the videos one at a time. On iPhone it stops about every 500 MB so you can save that batch to Photos in one go (phones run out of memory holding more); elsewhere each file downloads as it finishes. YouTube Mixes can't be listed.
 - On Vercel, deno (which yt-dlp needs for YouTube) is fetched from the official pinned GitHub release on first use and checked against its SHA-256.
 
 ## Run locally

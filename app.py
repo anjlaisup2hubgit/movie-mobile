@@ -23,8 +23,8 @@ from yt_dlp.utils import DownloadError
 TMP = tempfile.gettempdir()
 os.environ.setdefault("DENO_DIR", os.path.join(TMP, "deno"))
 
-# Vercel's /tmp holds about 500 MB, shared with deno and ffmpeg. Merging a video needs
-# room for the video, the audio and the merged file at the same time.
+# Vercel's /tmp holds about 500 MB, shared with deno and ffmpeg. The video is piped
+# straight into ffmpeg, so a download needs room for the audio and the finished file.
 MAX_BYTES = 450 * 1024 * 1024
 
 
@@ -209,7 +209,22 @@ def _base_opts():
     return opts
 
 
-def _check_url(url):
+PLAYLIST_MAX = 100
+
+
+def _list_id(url):
+    """The playlist id in a link, if it has a usable one."""
+    try:
+        parsed = urlparse(url if re.match(r"^https?://", url or "", re.I) else "https://" + (url or ""))
+    except ValueError:
+        return None
+    if (parsed.hostname or "").lower() not in YOUTUBE_HOSTS:
+        return None
+    lid = (parse_qs(parsed.query).get("list") or [None])[0]
+    return lid if lid and re.fullmatch(r"[\w-]{2,64}", lid) else None
+
+
+def _check_url(url, allow_playlist=False):
     url = (url or "").strip()
     if not url:
         raise UserError("Paste a YouTube link first.")
@@ -227,6 +242,11 @@ def _check_url(url):
         url = "https://youtu.be" + parsed.path
     if not YoutubeIE.suitable(url):
         if "list" in parse_qs(parsed.query) or "/playlist" in parsed.path:
+            lid = _list_id(url)
+            if allow_playlist and lid:
+                return "https://www.youtube.com/playlist?list=" + lid
+            if allow_playlist:
+                raise UserError("That playlist link looks incomplete. Copy it again with YouTube's Share button.")
             raise UserError("That's a playlist. Open one video and share its link instead.")
         raise UserError("That isn't a link to a YouTube video. Open the video and use its Share button.")
     return url
@@ -299,7 +319,8 @@ def _qualities(info):
         needs = size
         if best.get("acodec") in (None, "none"):
             size += audio_size
-            needs = size * 2  # the two parts plus the merged file
+            # The video streams straight into the merged file; only the audio is kept apart.
+            needs = size + audio_size
         out.append({
             "id": str(best["height"]),
             "label": f"{best['height']}p",
@@ -318,7 +339,10 @@ async def _user_error(_, exc: UserError):
 
 @app.get("/api/info")
 def info(url: str = Query("")):
-    url = _check_url(url)
+    raw = url
+    url = _check_url(url, allow_playlist=True)
+    if url.startswith("https://www.youtube.com/playlist?"):
+        return _playlist_info(url)
     opts = _base_opts()
     try:
         with yt_dlp.YoutubeDL(opts) as ydl:
@@ -346,6 +370,64 @@ def info(url: str = Query("")):
         "thumbnail": data.get("thumbnail"),
         "url": data.get("webpage_url") or url,
         "qualities": qualities,
+        # A video opened from a playlist: let the page offer the whole list too.
+        # (Mixes, ids starting RD, can't be listed.)
+        "playlist": ("https://www.youtube.com/playlist?list=" + _list_id(raw))
+        if _list_id(raw) and not _list_id(raw).startswith("RD") else None,
+    }
+
+
+def _playlist_info(url):
+    opts = _base_opts()
+    opts.update({
+        "extract_flat": "in_playlist",
+        "playlistend": PLAYLIST_MAX,
+        "noplaylist": False,
+        # youtube:tab reads playlists; the playlist page then lists plain videos.
+        "allowed_extractors": ["youtube", "youtube:tab"],
+    })
+    try:
+        with yt_dlp.YoutubeDL(opts) as ydl:
+            data = ydl.extract_info(url, download=False)
+    except DownloadError as e:
+        low = str(e).lower()
+        if "unviewable" in low:
+            print("yt-dlp error:", str(e)[:300], flush=True)
+            raise UserError("YouTube Mixes can't be downloaded as a playlist. Use a normal playlist.", 400)
+        if "does not exist" in low or ("playlist" in low and "unavailable" in low):
+            print("yt-dlp error:", str(e)[:300], flush=True)
+            raise UserError("This playlist can't be opened. It may be private or deleted.", 404)
+        raise _friendly(e)
+    finally:
+        _cleanup(opts)
+    entries = []
+    for e in data.get("entries") or []:
+        if not e or not e.get("id"):
+            continue
+        title = e.get("title") or ""
+        # Private and deleted videos stay listed in playlists but can't be fetched.
+        if title in ("[Private video]", "[Deleted video]") or e.get("availability") in ("private", "needs_auth"):
+            continue
+        if e.get("live_status") in ("is_live", "is_upcoming"):
+            continue
+        entries.append({
+            "id": e["id"],
+            "title": title or "video",
+            "duration": e.get("duration") or 0,
+            "url": "https://www.youtube.com/watch?v=" + e["id"],
+        })
+    if not entries:
+        raise UserError("This playlist has no videos that can be downloaded.", 404)
+    total = data.get("playlist_count") or len(entries)
+    return {
+        "kind": "playlist",
+        "id": data.get("id"),
+        "title": data.get("title") or "Playlist",
+        "channel": data.get("channel") or data.get("uploader") or "",
+        "url": url,
+        "count": len(entries),
+        "more": max(0, total - PLAYLIST_MAX),
+        "entries": entries,
     }
 
 
@@ -381,6 +463,121 @@ def _safe_name(title, ext):
     return f"{name}.{ext}"
 
 
+class _TooBig(Exception):
+    pass
+
+
+CHUNK = 10 * 1024 * 1024  # YouTube slows down long single requests, so fetch in ranges
+
+
+def _fetch(ydl, fmt, write, limit):
+    """Download one format through yt-dlp's networking, in byte ranges, passing each
+    piece to write(). Stops with _TooBig once more than `limit` bytes arrive."""
+    from yt_dlp.networking import Request
+    from yt_dlp.networking.exceptions import HTTPError, TransportError
+
+    headers = dict(fmt.get("http_headers") or {})
+    total = fmt.get("filesize") or None
+    pos = 0
+    stalls = 0
+    while total is None or pos < total:
+        end = pos + CHUNK - 1
+        if total:
+            end = min(end, total - 1)
+        start = pos
+        try:
+            with ydl.urlopen(Request(fmt["url"], headers={**headers, "Range": f"bytes={pos}-{end}"})) as r:
+                if r.status == 206:
+                    rng = r.headers.get("Content-Range") or ""
+                    if total is None and rng.rsplit("/", 1)[-1].isdigit():
+                        total = int(rng.rsplit("/", 1)[-1])
+                elif pos == 0:  # range ignored: this reply is the whole file
+                    length = r.headers.get("Content-Length") or ""
+                    total = int(length) if length.isdigit() else None
+                    end = None
+                else:
+                    raise ConnectionError("server ignored the byte range")
+                while True:
+                    buf = r.read(1024 * 1024)
+                    if not buf:
+                        break
+                    pos += len(buf)
+                    if pos > limit:
+                        raise _TooBig()
+                    write(buf)
+        except HTTPError as e:
+            if e.status == 416 and pos > 0:  # asked past the end: we have it all
+                break
+            raise
+        except TransportError:
+            pass  # dropped connection: carry on from where it stopped
+        if pos == start:
+            stalls += 1
+            if stalls > 3:
+                raise ConnectionError(f"download stalled at {pos} bytes")
+            continue
+        stalls = 0
+        if total is None and (end is None or pos - start < end - start + 1):
+            break  # no size known and a short reply: that was the end
+    if total and pos < total:
+        raise ConnectionError(f"download stopped at {pos} of {total} bytes")
+
+
+def _save_merged(ydl, data, workdir, out, ffmpeg):
+    """Write the finished file. The video goes straight from YouTube into ffmpeg,
+    so only the audio and the output ever sit on disk."""
+    import subprocess
+
+    if not ffmpeg:
+        ffmpeg = shutil.which("ffmpeg")
+    if not ffmpeg:
+        raise RuntimeError("ffmpeg not found")
+    formats = data.get("requested_formats") or [data]
+    main, extra = formats[0], formats[1:]
+    limit = min(_free_bytes(), MAX_BYTES)
+
+    audio_path = None
+    if extra:
+        audio_path = os.path.join(workdir, "audio.part")
+        with open(audio_path, "wb") as f:
+            _fetch(ydl, extra[0], f.write, limit)
+        limit -= os.path.getsize(audio_path)
+
+    is_audio = main.get("vcodec") == "none"
+    args = [ffmpeg, "-hide_banner", "-loglevel", "error", "-y", "-i", "pipe:0"]
+    if audio_path:
+        args += ["-i", audio_path, "-map", "0:v:0", "-map", "1:a:0"]
+    else:
+        args += ["-map", "0:a:0"] if is_audio else ["-map", "0"]
+    args += ["-c", "copy", "-f", "mp4", out]
+    log_path = os.path.join(workdir, "ffmpeg.log")
+    with open(log_path, "wb") as log:
+        proc = subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=log)
+        try:
+            # The output is about as big as what goes in, so the same limit covers it.
+            _fetch(ydl, main, proc.stdin.write, limit)
+            proc.stdin.close()
+        except BrokenPipeError:
+            pass
+        except BaseException:
+            proc.kill()
+            proc.wait()
+            raise
+        code = proc.wait(timeout=120)
+    if audio_path:
+        try:
+            os.remove(audio_path)
+        except OSError:
+            pass
+    with open(log_path, "rb") as log:
+        err = log.read().decode("utf-8", "replace")
+    if code != 0 or not os.path.isfile(out) or os.path.getsize(out) == 0:
+        print("ffmpeg failed:", code, err[-500:], flush=True)
+        if "no space left" in err.lower():
+            raise _TooBig()
+        raise RuntimeError("ffmpeg failed")
+
+
 @app.get("/api/download")
 def download(url: str = Query(""), q: str = Query("720")):
     url = _check_url(url)
@@ -396,29 +593,30 @@ def download(url: str = Query(""), q: str = Query("720")):
     workdir = os.path.join(TMP, "mm-" + uuid.uuid4().hex)
     os.makedirs(workdir)
     opts = _base_opts()
-    opts.update({
-        "format": fmt,
-        "outtmpl": os.path.join(workdir, "video.%(ext)s"),
-        "max_filesize": min(_free_bytes(), MAX_BYTES),
-        "overwrites": True,
-        "match_filter": _not_live,
-    })
-    if ext == "mp4":
-        opts["merge_output_format"] = "mp4"
+    opts.update({"format": fmt, "match_filter": _not_live})
+    out = os.path.join(workdir, "video." + ext)
+    too_big = UserError("This video is too big for this quality here. Pick a lower one.", 413)
     try:
         with yt_dlp.YoutubeDL(opts) as ydl:
-            data = ydl.extract_info(url, download=True)
+            data = ydl.extract_info(url, download=False)
+            if data.get("is_live") or data.get("live_status") in ("is_live", "is_upcoming"):
+                raise UserError("Live streams and premieres can't be downloaded until they've finished.")
+            if not data.get("requested_formats") and not data.get("url"):
+                raise UserError("That quality isn't available for this video. Pick another one.")
+            _save_merged(ydl, data, workdir, out, opts.get("ffmpeg_location"))
+    except UserError:
+        shutil.rmtree(workdir, ignore_errors=True)
+        raise
+    except _TooBig:
+        shutil.rmtree(workdir, ignore_errors=True)
+        raise too_big
     except DownloadError as e:
         shutil.rmtree(workdir, ignore_errors=True)
-        low = str(e).lower()
-        if "postprocessing" in low or "conversion failed" in low:
-            print("merge failed:", str(e)[:300], flush=True)
-            raise UserError("This video is too big for this quality here. Pick a lower one.", 413)
         raise _friendly(e)
     except OSError as e:
         shutil.rmtree(workdir, ignore_errors=True)
         if e.errno == 28:
-            raise UserError("This video is too big for this quality here. Pick a lower one.", 413)
+            raise too_big
         print("download failed:", repr(e)[:500], flush=True)
         raise UserError("Something went wrong while downloading. Try again.", 500)
     except Exception as e:
@@ -428,17 +626,8 @@ def download(url: str = Query(""), q: str = Query("720")):
     finally:
         _cleanup(opts)
 
-    # Only the finished file counts. If one part was skipped (e.g. too big), yt-dlp
-    # leaves the other part behind, such as just the audio of a video.
-    expected = "video." + ext
-    files = [expected] if os.path.isfile(os.path.join(workdir, expected)) else []
-    if not files:
-        shutil.rmtree(workdir, ignore_errors=True)
-        if data.get("is_live") or data.get("live_status") in ("is_live", "is_upcoming"):
-            raise UserError("Live streams and premieres can't be downloaded until they've finished.")
-        raise UserError("This video is too big for this quality here. Pick a lower one.", 413)
-    path = os.path.join(workdir, files[0])
-    real_ext = files[0].rsplit(".", 1)[-1]
+    path = out
+    real_ext = ext
     name = _safe_name(data.get("title"), real_ext)
     media = "video/mp4" if real_ext == "mp4" else "audio/mp4"
     return FileResponse(

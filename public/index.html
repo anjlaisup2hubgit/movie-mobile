@@ -53,6 +53,17 @@
   .hint { color: var(--muted); font-size: 13px; margin-top: 18px; }
   a.btn { display: flex; align-items: center; justify-content: center; text-decoration: none;
     font-weight: 600; border-radius: 12px; min-height: 48px; padding: 14px 16px; }
+  .pl-note { color: var(--muted); font-size: 14px; margin: 6px 14px 0; }
+  .pl-list { list-style: none; margin: 0; padding: 0 14px 14px; max-height: 50vh; overflow-y: auto; }
+  .pl-list li { display: flex; gap: 10px; align-items: baseline; padding: 9px 0;
+    border-top: 1px solid var(--line); font-size: 15px; }
+  .pl-list .t { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+  .pl-list .t small { display: block; color: var(--muted); font-size: 13px; }
+  .pl-list .s { flex: none; width: 1.4em; text-align: center; color: var(--muted); }
+  .pl-list .s.ok { color: var(--ok); }
+  .pl-list .s.bad { color: #ff6b73; }
+  .pl-list li.now { color: var(--accent); }
+  .linkbtn { margin: 0 14px 14px; width: calc(100% - 28px); }
   [hidden] { display: none !important; }
 </style>
 </head>
@@ -86,8 +97,23 @@
     </div>
   </section>
 
+  <section class="card" id="playlist" hidden>
+    <div class="meta">
+      <p class="title" id="plTitle"></p>
+      <div class="channel" id="plSub"></div>
+    </div>
+    <p class="pl-note">Pick a quality for every video. Videos that don't have it use the next one down.</p>
+    <div class="choices" id="plChoices"></div>
+    <div class="status" id="plStatus" hidden>
+      <div id="plText"></div>
+      <div class="bar" id="plBar"><i id="plBarFill"></i></div>
+      <div class="row" id="plButtons"></div>
+    </div>
+    <ol class="pl-list" id="plList"></ol>
+  </section>
+
   <p class="hint">On iPhone, tap <b>Save to Photos</b> when the download finishes, then pick
-    “Save Video” in the share sheet. Audio goes to Files.</p>
+    “Save Video” in the share sheet. Audio goes to Files. Playlists save in batches.</p>
 </main>
 
 <script>
@@ -163,16 +189,26 @@ $('form').onsubmit = async (e) => {
   if (!url) { showError('Paste a YouTube link first.'); return; }
   if (controller) controller.abort();
   resetDownload();
+  resetPlaylist();
   $('video').hidden = true;
+  $('playlist').hidden = true;
   controller = new AbortController();
   setBusy(true);
   $('find').textContent = 'Finding…';
   try {
     const res = await fetch('/api/info?url=' + encodeURIComponent(url), { signal: controller.signal });
     if (!res.ok) throw new Error(await readError(res));
-    current = await res.json();
-    renderVideo();
-    history.replaceState(null, '', '?url=' + encodeURIComponent(current.url));
+    const data = await res.json();
+    if (data.kind === 'playlist') {
+      current = null;
+      playlist = data;
+      renderPlaylist();
+    } else {
+      playlist = null;
+      current = data;
+      renderVideo();
+    }
+    history.replaceState(null, '', '?url=' + encodeURIComponent(data.url));
   } catch (err) {
     if (err.name !== 'AbortError') showError(err.name === 'TypeError'
       ? 'No connection. Check your internet and try again.' : err.message);
@@ -207,7 +243,232 @@ function renderVideo() {
     b.onclick = () => startDownload(q);
     box.append(b);
   }
+  const old = $('wholeList');
+  if (old) old.remove();
+  if (current.playlist) {
+    const b = button('This video is in a playlist: get the whole playlist', 'ghost linkbtn', () => {
+      $('url').value = current.playlist;
+      $('form').requestSubmit();
+    });
+    b.id = 'wholeList';
+    $('status').after(b);
+  }
   $('video').hidden = false;
+}
+
+// ---- Playlists ----
+let playlist = null;      // playlist info from /api/info
+let plFiles = [];         // downloaded files waiting to be saved (iPhone)
+// Phones run out of memory holding many videos, so save in batches of about this much.
+const BATCH_BYTES = 500 * 1048576;
+const PL_QUALITIES = [
+  { id: '1080', label: '1080p' }, { id: '720', label: '720p' },
+  { id: '480', label: '480p' }, { id: '360', label: '360p' },
+  { id: 'audio', label: 'Audio only' },
+];
+
+function resetPlaylist() {
+  plFiles = [];
+  $('plStatus').hidden = true;
+  $('plText').classList.remove('done');
+  $('plButtons').replaceChildren();
+}
+
+function plStatus(text, pct) {
+  $('plStatus').hidden = false;
+  $('plText').textContent = text;
+  const bar = $('plBar');
+  bar.hidden = pct === null;
+  bar.classList.toggle('wait', pct === undefined);
+  $('plBarFill').style.width = pct === undefined || pct === null ? '' : pct + '%';
+}
+
+function renderPlaylist() {
+  $('plTitle').textContent = playlist.title;
+  $('plSub').textContent = [playlist.channel, playlist.count + ' videos' +
+    (playlist.more ? ' (the first ' + playlist.count + '; ' + playlist.more + ' more not included)' : '')]
+    .filter(Boolean).join(' · ');
+  const box = $('plChoices');
+  box.replaceChildren();
+  for (const q of PL_QUALITIES) {
+    const b = document.createElement('button');
+    b.type = 'button';
+    b.className = 'choice' + (q.id === 'audio' ? ' audio' : '');
+    b.dataset.tooBig = '0';
+    const label = document.createElement('span');
+    label.textContent = q.label;
+    const small = document.createElement('small');
+    small.textContent = 'Download all ' + playlist.count;
+    b.append(label, small);
+    b.onclick = () => startPlaylist(q);
+    box.append(b);
+  }
+  const list = $('plList');
+  list.replaceChildren();
+  playlist.entries.forEach((e) => {
+    const li = document.createElement('li');
+    const s = document.createElement('span');
+    s.className = 's';
+    const t = document.createElement('span');
+    t.className = 't';
+    t.textContent = e.title;
+    const small = document.createElement('small');
+    small.textContent = e.duration ? fmtTime(e.duration) : '';
+    t.append(small);
+    li.append(s, t);
+    list.append(li);
+  });
+  $('playlist').hidden = false;
+}
+
+function markRow(i, state, note) {
+  const li = $('plList').children[i];
+  if (!li) return;
+  const s = li.querySelector('.s');
+  s.textContent = { now: '↓', ok: '✓', bad: '✕', '': '' }[state];
+  s.className = 's' + (state === 'ok' ? ' ok' : state === 'bad' ? ' bad' : '');
+  li.classList.toggle('now', state === 'now');
+  if (note !== undefined) li.querySelector('small').textContent = note;
+  if (state === 'now') li.scrollIntoView({ block: 'nearest' });
+}
+
+function canShareFiles(files) {
+  try { return !!(navigator.canShare && navigator.canShare({ files })); } catch { return false; }
+}
+
+// Not iPhone: hand each file to the browser as a normal download.
+function downloadFile(file) {
+  const url = URL.createObjectURL(file);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = file.name;
+  document.body.append(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 60000);
+}
+
+// iPhone: sharing needs a tap, so pause and wait for one. Resolves true once saved
+// (or skipped), and false if the whole playlist download was cancelled.
+function askToSave(isAudio, last, signal, tally) {
+  return new Promise((resolve) => {
+    const n = plFiles.length;
+    const what = n + (isAudio ? (n === 1 ? ' audio file' : ' audio files') : (n === 1 ? ' video' : ' videos'));
+    plStatus((last ? 'All done. ' : 'Batch ready. ') + 'Save ' + what + ' now' +
+      (last ? '.' : ', then the next ones download.'), null);
+    const row = $('plButtons');
+    const finish = (ok) => {
+      signal.removeEventListener('abort', onAbort);
+      plFiles = [];
+      row.replaceChildren();
+      resolve(ok);
+    };
+    const onAbort = () => finish(false);
+    signal.addEventListener('abort', onAbort);
+    const save = button(isAudio ? 'Save ' + what : 'Save ' + what + ' to Photos', 'primary', async () => {
+      try {
+        await navigator.share({ files: plFiles });
+        tally.saved += n;
+        finish(true);
+      } catch (err) {
+        if (err.name !== 'AbortError') {
+          // One big share can fail; fall back to one at a time.
+          plStatus('Saving them together failed. Save them one at a time:', null);
+          row.replaceChildren(...plFiles.map((f, i) => button('Save ' + (i + 1), 'ghost', async () => {
+            try { await navigator.share({ files: [f] }); tally.saved += 1; } catch {}
+          })), button(last ? 'Done' : 'Continue', 'primary', () => finish(true)));
+        }
+      }
+    });
+    const skip = button(last ? 'Don’t save' : 'Skip these', 'ghost', () => finish(true));
+    row.replaceChildren(save, skip);
+    if (!last) row.append(button('Stop', 'ghost', () => controller && controller.abort()));
+  });
+}
+
+async function startPlaylist(q) {
+  if (!playlist || controller) return;
+  showError('');
+  resetDownload();
+  resetPlaylist();
+  const entries = playlist.entries;
+  entries.forEach((_, i) => markRow(i, '', entries[i].duration ? fmtTime(entries[i].duration) : ''));
+  controller = new AbortController();
+  const signal = controller.signal;
+  setBusy(true);
+  const isAudio = q.id === 'audio';
+  const viaShare = isIOS && canShareFiles([new File([''], 'x.mp4', { type: 'video/mp4' })]);
+  const tally = { ok: 0, failed: 0, saved: 0 };
+  let batchBytes = 0;
+  let stopped = '';
+  $('plStatus').scrollIntoView({ behavior: 'smooth', block: 'center' });
+  try {
+    for (let i = 0; i < entries.length; i++) {
+      if (signal.aborted) break;
+      const e = entries[i];
+      markRow(i, 'now');
+      const head = 'Video ' + (i + 1) + ' of ' + entries.length + ': ';
+      $('plButtons').replaceChildren(button('Cancel', 'ghost', () => controller && controller.abort()));
+      plStatus(head + 'getting it ready…', undefined);
+      try {
+        const file = await fetchFile(e.url, q.id, e.title, signal, (got, total) =>
+          plStatus(head + (got ? fmtBytes(got) + (total ? ' of ' + fmtBytes(total) : '') : 'getting it ready…'),
+            total ? Math.min(100, got / total * 100) : undefined));
+        tally.ok++;
+        markRow(i, 'ok', fmtBytes(file.size));
+        if (viaShare) {
+          plFiles.push(file);
+          batchBytes += file.size;
+          if (batchBytes >= BATCH_BYTES && i < entries.length - 1) {
+            batchBytes = 0;
+            if (!await askToSave(isAudio, false, signal, tally)) break;
+          }
+        } else {
+          downloadFile(file);
+        }
+      } catch (err) {
+        if (err.name === 'AbortError') break;
+        tally.failed++;
+        markRow(i, 'bad', err.name === 'TypeError' ? 'Connection dropped' : err.message);
+        // YouTube blocking the server or the connection going away: the rest would fail too.
+        if (err.status === 503 || err.name === 'TypeError') {
+          stopped = err.name === 'TypeError'
+            ? 'The connection dropped, so the rest were stopped.' : err.message;
+          break;
+        }
+      }
+    }
+    if (plFiles.length && !signal.aborted) await askToSave(isAudio, true, signal, tally);
+  } finally {
+    for (let i = 0; i < entries.length; i++) {
+      const li = $('plList').children[i];
+      if (li && li.classList.contains('now')) markRow(i, '');
+    }
+    const cancelled = signal.aborted;
+    plFiles = [];
+    controller = null;
+    setBusy(false);
+    $('plButtons').replaceChildren();
+    const parts = [];
+    if (viaShare) {
+      if (tally.saved) parts.push('✓ Saved ' + tally.saved + (isAudio ? ' audio files.' : ' to your Photos (newest in Recents).'));
+      else if (tally.ok) parts.push('Downloaded ' + tally.ok + ', none saved.');
+    } else if (tally.ok) {
+      parts.push('✓ Downloaded ' + tally.ok + '.');
+    }
+    if (tally.failed) parts.push(tally.failed + ' couldn’t be downloaded (marked ✕).');
+    if (stopped) parts.push(stopped);
+    if (cancelled) parts.push('Cancelled.');
+    plStatus(parts.join(' ') || 'Nothing was downloaded.', null);
+    $('plText').classList.toggle('done', !!tally.saved || (!viaShare && !!tally.ok));
+    if (viaShare && tally.saved && !isAudio) {
+      const open = document.createElement('a');
+      open.className = 'btn ghost';
+      open.href = 'photos-redirect://';
+      open.textContent = 'Open Photos';
+      $('plButtons').append(open);
+    }
+  }
 }
 
 function setStatus(text, pct) {
@@ -235,30 +496,10 @@ async function startDownload(q) {
   $('status').scrollIntoView({ behavior: 'smooth', block: 'center' });
   $('statusButtons').replaceChildren(button('Cancel', 'ghost', () => controller && controller.abort()));
   try {
-    const url = '/api/download?url=' + encodeURIComponent(current.url) + '&q=' + encodeURIComponent(q.id);
-    const res = await fetch(url, { signal: controller.signal });
-    if (!res.ok) throw new Error(await readError(res));
-    const total = Number(res.headers.get('content-length')) || 0;
-    const chunks = [];
-    let got = 0;
-    if (res.body && res.body.getReader) {
-      const reader = res.body.getReader();
-      for (;;) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        chunks.push(value);
-        got += value.length;
-        setStatus('Downloading… ' + fmtBytes(got) + (total ? ' of ' + fmtBytes(total) : ''),
-          total ? Math.min(100, got / total * 100) : undefined);
-      }
-    } else {
-      chunks.push(await res.arrayBuffer());
-    }
-    if (total && got && got < total) throw new Error('The download was cut off. Try again.');
     const isAudio = q.id === 'audio';
-    const type = isAudio ? 'audio/mp4' : 'video/mp4';
-    const name = fileName(current.title, isAudio ? 'm4a' : 'mp4');
-    savedFile = new File(chunks, name, { type });
+    savedFile = await fetchFile(current.url, q.id, current.title, controller.signal, (got, total) =>
+      setStatus('Downloading… ' + fmtBytes(got) + (total ? ' of ' + fmtBytes(total) : ''),
+        total ? Math.min(100, got / total * 100) : undefined));
     blobUrl = URL.createObjectURL(savedFile);
     showSaveButtons(isAudio);
   } catch (err) {
@@ -270,6 +511,39 @@ async function startDownload(q) {
     controller = null;
     setBusy(false);
   }
+}
+
+// Download one video (or its audio) and return it as a File.
+async function fetchFile(videoUrl, qid, title, signal, onProgress) {
+  const url = '/api/download?url=' + encodeURIComponent(videoUrl) + '&q=' + encodeURIComponent(qid);
+  const res = await fetch(url, { signal });
+  if (!res.ok) {
+    const err = new Error(await readError(res));
+    err.status = res.status;
+    throw err;
+  }
+  const total = Number(res.headers.get('content-length')) || 0;
+  const chunks = [];
+  let got = 0;
+  onProgress(0, total);
+  if (res.body && res.body.getReader) {
+    const reader = res.body.getReader();
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      chunks.push(value);
+      got += value.length;
+      onProgress(got, total);
+    }
+  } else {
+    const buf = await res.arrayBuffer();
+    chunks.push(buf);
+    got = buf.byteLength;
+  }
+  if (total && got < total) throw new Error('The download was cut off. Try again.');
+  const isAudio = qid === 'audio';
+  return new File(chunks, fileName(title, isAudio ? 'm4a' : 'mp4'),
+    { type: isAudio ? 'audio/mp4' : 'video/mp4' });
 }
 
 function fileName(title, ext) {
@@ -289,8 +563,12 @@ function showSaveButtons(isAudio) {
   // Elsewhere a normal download is the main way, with sharing as an extra.
   const shareFirst = canShare && isIOS;
   const share = async () => {
-    try { await navigator.share({ files: [savedFile] }); }
-    catch (err) {
+    try {
+      await navigator.share({ files: [savedFile] });
+      // The share sheet only tells us an action finished, not which one, so the
+      // wording covers Photos without claiming it for sure.
+      showSaved(isAudio, shareFirst);
+    } catch (err) {
       if (err.name !== 'AbortError') showError('Sharing failed. Use “Save to Files” instead.');
     }
   };
@@ -303,6 +581,22 @@ function showSaveButtons(isAudio) {
   row.append(a);
   if (canShare && !shareFirst) row.append(button('Share', 'ghost', share));
   if (!isIOS) a.click();
+}
+
+function showSaved(isAudio, toPhotos) {
+  const text = $('statusText');
+  text.textContent = isAudio || !toPhotos
+    ? '✓ Done: ' + savedFile.name
+    : '✓ Saved. It’s in your Photos, at the bottom of Recents.';
+  text.classList.add('done');
+  if (!isAudio && toPhotos && !$('openPhotos')) {
+    const open = document.createElement('a');
+    open.id = 'openPhotos';
+    open.className = 'btn ghost';
+    open.href = 'photos-redirect://';
+    open.textContent = 'Open Photos';
+    $('statusButtons').append(open);
+  }
 }
 
 // Open with ?url=... (e.g. from a shortcut) to look it up straight away.
